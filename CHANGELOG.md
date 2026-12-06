@@ -10,6 +10,12 @@ This project uses simple semantic versioning while the plugin is young:
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-06
+
+### Fixed
+
+- Renaming a channel or thread no longer starts an agent run. Fluxer delivers a rename as a system-type message (`type` 4) carrying the renamer's author and the new name as `content`, so the previous title became an inbound message and the adapter answered it — then recorded that system message as the chat's reply anchor, which the server refuses to quote. Only an ordinary message (`type` 0) opens a turn now; an unreadable kind is still treated as ordinary, so a kind the server has not sent yet costs a discarded message rather than silence.
+
 ## [0.6.1] - 2026-12-06
 
 ### Fixed

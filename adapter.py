@@ -693,6 +693,23 @@ def _body_mentions(exc: BaseException, word: str):
         return None
 
 
+def _is_system_message_type(value: Any) -> bool:
+    """Whether a wire ``type`` means "not an ordinary message".
+
+    Fluxer marks platform-written events with a non-zero ``type`` and still fills in
+    an author and text: a channel rename is type 4 and its content is the new name, a
+    thread notice or run marker is type 19. Everything a participant actually wrote
+    arrives as type 0. An unreadable value is treated as ordinary, so a server that
+    starts sending a kind we do not recognise costs a discarded turn, not silence.
+    """
+    if value in (None, ""):
+        return False
+    try:
+        return int(value) != 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _is_reference_rejected_error(exc: BaseException) -> bool:
     """True when Fluxer refused the outbound ``message_reference`` itself.
 
@@ -5827,6 +5844,16 @@ class FluxerAdapter(BasePlatformAdapter):
         # same way, because a reply quote hands its id back as the anchor.
         self._record_event_message_types(data)
         if msg_id and not self._remember_message_id(msg_id):
+            return
+
+        # Only an ordinary message is a turn. A system-type post carries an author and
+        # text (renaming this thread to "fork fluxer plugin with fixes" arrived as a
+        # type 4 message whose content WAS that name), and it used to reach admission:
+        # the adapter spent a full agent run replying to the new channel name, and then
+        # recorded that system message as the chat's reply anchor -- which the server
+        # refuses to quote, the same pairing that produced the late, unquoted replies.
+        if _is_system_message_type(data.get("type")):
+            logger.info("Fluxer ignoring system-type message (type=%s)", data.get("type"))
             return
 
         author = data.get("author") or data.get("user") or {}

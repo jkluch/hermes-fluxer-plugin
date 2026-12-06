@@ -1,4 +1,4 @@
-"""Two thread defects seen live, and the shapes they turn on.
+"""Three thread defects seen live, and the shapes they turn on.
 
 Reply anchors
 -------------
@@ -20,12 +20,21 @@ current core hands over does not have that name, so every poll raised
 ``AttributeError``, the optional-naming guard swallowed it, and every automatic
 thread kept its placeholder name for its whole life. The lookup now works across
 the store surfaces core actually ships.
+
+System-type messages
+--------------------
+Renaming a thread reached the adapter as an ordinary inbound message: Fluxer marks
+it ``type`` 4 and puts the NEW NAME in ``content`` under the renamer's author, so
+the plugin opened a full agent run to answer the title as if it had been typed, and
+then recorded that system message as the chat's reply anchor -- which the server
+refuses to quote, the same pairing as the first defect. Only type 0 is a turn.
 """
 
 from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -308,3 +317,86 @@ def test_title_lookup_does_not_adopt_another_participants_session():
     )
 
     assert _title_lookup(adapter, store) is None
+
+
+# --------------------------------------------------------------------------
+# System-type messages are not turns
+# --------------------------------------------------------------------------
+
+
+def _rename_event(message_id: str = "msg-rename-1", message_type: int = 4):
+    """The live shape of a thread rename: author and text, but a system type."""
+    return {
+        "id": message_id,
+        "channel_id": PARENT,
+        "type": message_type,
+        "content": "fork fluxer plugin with fixes",
+        "author": {"id": OWNER, "username": "Gwyn", "bot": False},
+    }
+
+
+def _stub_admission(adapter):
+    """Neutralize everything after the admission gate so a test cannot hang on REST."""
+    adapter._extract_attachments = AsyncMock(return_value=([], []))
+    adapter._resolve_reply_context = AsyncMock(return_value=(None, None))
+    adapter._resolve_channel_kind = AsyncMock(return_value=None)
+    adapter._resolve_thread_info = AsyncMock(return_value=None)
+    adapter._classify_untyped_event = Mock(return_value="channel")
+    admission = Mock(return_value=(False, ""))
+    adapter._should_process_message = admission
+    return admission
+
+
+@pytest.mark.asyncio
+async def test_renamed_thread_does_not_open_a_turn():
+    """A rename is a system message; answering it burns a run on the new name."""
+    adapter = _adapter()
+    admission = _stub_admission(adapter)
+
+    await adapter._handle_message_create(_rename_event(), {})
+
+    assert admission.called is False, "a system-type message reached admission"
+    assert adapter._last_inbound_by_chat.get(PARENT) is None
+
+
+@pytest.mark.asyncio
+async def test_renamed_thread_does_not_become_the_reply_anchor():
+    """The anchor poisoned here is what the server later refused to quote."""
+    adapter = _adapter()
+    _stub_admission(adapter)
+
+    await adapter._handle_message_create(_rename_event(), {})
+
+    assert adapter._last_inbound_by_chat.get(PARENT) is None
+    assert adapter._is_unreferenceable("msg-rename-1")
+
+
+@pytest.mark.asyncio
+async def test_thread_notice_does_not_open_a_turn():
+    adapter = _adapter()
+    admission = _stub_admission(adapter)
+
+    await adapter._handle_message_create(_rename_event("msg-notice-1", 19), {})
+
+    assert admission.called is False
+
+
+@pytest.mark.asyncio
+async def test_ordinary_message_still_reaches_admission():
+    """The filter must not swallow what a participant actually wrote."""
+    adapter = _adapter()
+    admission = _stub_admission(adapter)
+
+    await adapter._handle_message_create(_rename_event("msg-ordinary-1", 0), {})
+
+    assert admission.called is True
+
+
+@pytest.mark.parametrize(("value", "system"), [
+    (0, False), ("0", False), (None, False), ("", False),
+    (4, True), (19, True), ("19", True),
+    ("not-a-type", False),
+])
+def test_system_type_detection(value, system):
+    """Unreadable kinds stay ordinary: a discarded turn beats silence."""
+    assert fluxer_adapter._is_system_message_type(value) is system

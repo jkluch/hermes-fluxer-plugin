@@ -1,9 +1,9 @@
 name: fluxer-platform
 label: Fluxer
 kind: platform
-version: 0.6.1
+version: 0.6.2
 # Fork of https://github.com/elkimek/hermes-fluxer-plugin (0.6.0) carrying the
-# thread reply-reference and session-title fixes; see CHANGELOG.md [Unreleased].
+# thread reply-reference, session-title, and system-message fixes; see CHANGELOG.md.
 description: >
   Fluxer gateway adapter for Hermes Agent. Native Fluxer integration using
   Fluxer's bot REST API for outbound messages, Gateway WebSocket events for
