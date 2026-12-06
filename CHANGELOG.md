@@ -10,6 +10,12 @@ This project uses simple semantic versioning while the plugin is young:
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-06
+
+### Fixed
+
+- A thread keeps ONE Hermes session even when the conversation started outside the chat. A handoff (CLI or desktop session → platform) turn never arrives through the adapter, so its session is keyed the way core builds handoff sources — parent channel in the `chat_id` slot, thread in the thread slot — while inbound messages are keyed on the thread's own id, because a Fluxer thread is its own chat container. Core hard-codes that mirror for Discord/Slack/Matrix/Telegram and gives a plugin no hook to declare it, so after a restart the next message in the thread opened a second session beside the first and the conversation appeared to have lost its link. The adapter now adopts the session that is already live for the thread instead of writing into core's session store, and the title lookup recognises a thread session keyed either way so an adopted thread still gets named. Adoption only triggers when the thread has no session of its own, never crosses profiles, expires after 30s so a finished handoff releases the thread, and fails open: an unreadable session store costs the lookup, never the message.
+
 ## [0.6.2] - 2026-12-06
 
 ### Fixed

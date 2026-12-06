@@ -1516,7 +1516,10 @@ class FluxerAdapter(BasePlatformAdapter):
         # bot's own previous reply is a common anchor, so without remembering the
         # refusal every later send in the turn fails the same way and the reply only
         # lands when the obligation redelivery rescues it ~30s later.
-        self._unreferenceable: OrderedDict[str, Optional[int]] = OrderedDict()
+        self._unreferenceable: "OrderedDict[str, Optional[int]]" = OrderedDict()
+        # Live session another Hermes path already opened for a thread, keyed by thread
+        # id -> (checked_at, session_id or None). See ``_handoff_session_for_thread``.
+        self._handoff_adoption: "OrderedDict[str, tuple[float, Optional[str]]]" = OrderedDict()
         self._unreferenceable_max = 1000
         # Threads already opened for a given (chat, anchor message) pair, so one
         # turn's progress bubble and final reply share a single thread instead of
@@ -3327,6 +3330,92 @@ class FluxerAdapter(BasePlatformAdapter):
                 return str(name or "")
         return None
 
+    _HANDOFF_SESSION_PRINCIPAL = "system:handoff"
+    _HANDOFF_ADOPTION_TTL = 30.0
+    _handoff_adoption_max = 500
+
+    def _adopted_source_ids(
+        self, chat_id: str, chat_type: str, parent_chat_id: Optional[str]
+    ) -> tuple[str, Optional[str]]:
+        """``(chat_id, thread_id)`` slots for a message: normally the thread alone.
+
+        Overridden to ``(parent, thread)`` only to join a session a handoff already
+        opened for this thread -- see ``_handoff_session_for_thread``.
+        """
+        thread_id = str(chat_id)
+        if chat_type != "thread" or not parent_chat_id or str(parent_chat_id) == thread_id:
+            return thread_id, None
+        if self._handoff_session_for_thread(thread_id, str(parent_chat_id)) is None:
+            return thread_id, None
+        return str(parent_chat_id), thread_id
+
+    def _handoff_session_for_thread(self, thread_id: str, parent_id: str) -> Optional[str]:
+        """The live session another Hermes path already opened for this thread, if any.
+
+        A handoff (CLI/desktop -> platform) turn never arrives through this adapter, so
+        its session is keyed the way CORE builds it: the parent channel in the ``chat_id``
+        slot and the thread in the thread slot. Inbound messages here are keyed on the
+        thread's own id, because a Fluxer thread IS a chat container. Core has no hook for
+        an adapter to declare that shape -- it hard-codes the Discord case -- so one thread
+        gets two live sessions and which conversation the user sees depends on which path
+        spoke last.
+
+        Repairing that from here means adopting the key that is already live instead of
+        writing into core's session store: an inbound message continues the handoff session
+        when that is the only session the thread has, so the thread keeps one conversation
+        whichever path speaks, including across a gateway restart. When the thread already
+        owns a session keyed the adapter's way, that one wins untouched -- adoption only
+        ever triggers in the case that is currently broken.
+        """
+        now = time.monotonic()
+        cached = self._handoff_adoption.get(thread_id)
+        if cached is not None and now - cached[0] < self._HANDOFF_ADOPTION_TTL:
+            self._handoff_adoption.move_to_end(thread_id)
+            return cached[1]
+        adopted = self._lookup_handoff_session(thread_id, parent_id)
+        self._handoff_adoption[thread_id] = (now, adopted)
+        self._handoff_adoption.move_to_end(thread_id)
+        while len(self._handoff_adoption) > self._handoff_adoption_max:
+            self._handoff_adoption.popitem(last=False)
+        return adopted
+
+    def _lookup_handoff_session(self, thread_id: str, parent_id: str) -> Optional[str]:
+        """One pass over the live gateway sessions; best-effort, never raises."""
+        store = self._get_session_store()
+        lister = getattr(store, "list_gateway_sessions", None)
+        if store is None or not callable(lister):
+            return None
+        profile = getattr(self, "_owner_profile", None)
+        rows: Any = None
+        try:
+            rows = lister(platform=str(self.platform.value))
+        except Exception:
+            return None
+        best_id: Optional[str] = None
+        best_rank = float("-inf")
+        for row in rows or []:
+            if not isinstance(row, Mapping) or not row.get("id"):
+                continue
+            # Never adopt across profiles: another bot's session is another conversation.
+            if profile is not None and row.get("profile_name") not in (None, profile):
+                continue
+            if str(row.get("chat_id") or "") == thread_id:
+                return None  # the thread already owns a canonical session
+            if str(row.get("chat_id") or "") != parent_id:
+                continue
+            if str(row.get("thread_id") or "") != thread_id:
+                continue
+            try:
+                rank = float(row.get("last_active") or row.get("started_at") or 0.0)
+            except (TypeError, ValueError):
+                rank = 0.0
+            if rank >= best_rank:
+                best_rank, best_id = rank, str(row["id"])
+        if best_id is None:
+            return None
+        logger.info("Fluxer thread continues the session a handoff opened for it (%s)", best_id)
+        return best_id
+
     def _find_session_id_for_chat(
         self, store: Any, chat_id: str, user_id: Optional[str]
     ) -> Optional[str]:
@@ -3366,9 +3455,18 @@ class FluxerAdapter(BasePlatformAdapter):
         for row in rows or []:
             if not isinstance(row, Mapping) or not row.get("id"):
                 continue
-            if str(row.get("chat_id") or "") != chat_id:
+            # A thread's session carries the thread in EITHER slot: this adapter keys it on
+            # the thread's own id, while a session opened by a handoff keys it on the parent
+            # channel with the thread in the thread slot. One conversation either way, so
+            # the title lookup has to find both or an adopted thread keeps its placeholder
+            # for life -- which is the exact bug this method exists to avoid.
+            if chat_id not in (str(row.get("chat_id") or ""), str(row.get("thread_id") or "")):
                 continue
-            if participant and str(row.get("user_id") or "") != participant:
+            # The handoff principal is the gateway itself, not a second participant, so its
+            # session is a legitimate one to name the thread from.
+            if participant and str(row.get("user_id") or "") not in (
+                participant, self._HANDOFF_SESSION_PRINCIPAL
+            ):
                 continue
             try:
                 rank = float(row.get("last_active") or row.get("started_at") or 0.0)
@@ -5585,8 +5683,14 @@ class FluxerAdapter(BasePlatformAdapter):
         )
         if pending_parent:
             self._threads_pending[source_chat_id] = pending_parent
+        # A thread whose session was opened by a handoff continues THAT session rather
+        # than opening a second one beside it (see ``_adopted_source_ids``).
+        source_chat_id, source_thread_id = self._adopted_source_ids(
+            source_chat_id, source_chat_type, parent_chat_id
+        )
         source = self.build_source(
             chat_id=source_chat_id,
+            thread_id=source_thread_id,
             chat_name=channel.get("name"),
             chat_type=source_chat_type,
             user_id=user_id or None,
@@ -5930,8 +6034,17 @@ class FluxerAdapter(BasePlatformAdapter):
                 self._inbound_text_by_message.popitem(last=False)
             while len(self._inbound_author_by_message) > self._inbound_text_by_message_max:
                 self._inbound_author_by_message.popitem(last=False)
+        # A thread whose session was opened by a handoff (CLI/desktop) continues THAT
+        # session instead of opening a second one beside it: core keys handoff sessions
+        # on the parent channel with the thread in the thread slot, and offers an adapter
+        # no way to declare that a thread is its own chat container. Adopting the live key
+        # keeps one thread on one session across a restart without writing to core's store.
+        source_chat_id, source_thread_id = self._adopted_source_ids(
+            source_chat_id, source_chat_type, parent_chat_id
+        )
         source = self.build_source(
             chat_id=source_chat_id,
+            thread_id=source_thread_id,
             chat_name=(data.get("channel") or {}).get("name"),
             chat_type=source_chat_type,
             user_id=author_id or None,
