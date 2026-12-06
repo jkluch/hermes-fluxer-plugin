@@ -693,6 +693,29 @@ def _body_mentions(exc: BaseException, word: str):
         return None
 
 
+def _is_reference_rejected_error(exc: BaseException) -> bool:
+    """True when Fluxer refused the outbound ``message_reference`` itself.
+
+    Two answers name the reference and nothing else about the request:
+    ``404 UNKNOWN_MESSAGE`` for an id the server cannot see (a stale anchor, or one
+    that lives in another container), and a ``400/422`` body that names
+    ``message_reference`` -- in practice ``INVALID_FORM_BODY`` with
+    ``CANNOT_REPLY_TO_SYSTEM_MESSAGE``, which Fluxer answers when the anchor is a
+    system-type post (a thread notice, a redirected-run marker) instead of an
+    ordinary message. Both mean the same recovery: resend without the reference, in
+    the same container. Any other 400 stays a plain body rejection, because retrying
+    an unrelated refusal would double-post a message the server may have stored.
+    """
+    if _is_unknown_message_error(exc):
+        return True
+    if not _is_body_rejection(exc):
+        return False
+    named = _body_mentions(exc, "message_reference")
+    if named is None:
+        named = _body_mentions(exc, "cannot_reply_to_system_message")
+    return named is True
+
+
 def _is_missing_channel_error(exc: BaseException) -> bool:
     """True when ``exc`` means the target channel or thread no longer exists.
 
@@ -1468,6 +1491,16 @@ class FluxerAdapter(BasePlatformAdapter):
         # message actually landed (bounded like the other per-adapter caches).
         self._message_destinations: OrderedDict[str, str] = OrderedDict()
         self._message_destinations_max = 5000
+        # Message ids the server will not accept as a reply anchor, mapped to the
+        # wire ``type`` that earned the refusal (``None`` when the server refused an
+        # id without telling us its kind). Fluxer stores system-type posts -- thread
+        # notices, redirected-run markers -- with a non-zero ``type`` and answers a
+        # reference to them with CANNOT_REPLY_TO_SYSTEM_MESSAGE. Inside a thread the
+        # bot's own previous reply is a common anchor, so without remembering the
+        # refusal every later send in the turn fails the same way and the reply only
+        # lands when the obligation redelivery rescues it ~30s later.
+        self._unreferenceable: OrderedDict[str, Optional[int]] = OrderedDict()
+        self._unreferenceable_max = 1000
         # Threads already opened for a given (chat, anchor message) pair, so one
         # turn's progress bubble and final reply share a single thread instead of
         # each creating its own.
@@ -2149,11 +2182,13 @@ class FluxerAdapter(BasePlatformAdapter):
             responses: List[Dict[str, Any]] = []
 
             # A stale or cross-container ``message_reference`` answers 404
-            # UNKNOWN_MESSAGE. That names the reference, not the delivery
-            # container, so retry ONCE in the same container without it instead
-            # of reading the 404 as a deleted thread (which used to escape to the
-            # parent with the invalid reference still attached) or dropping the
-            # message outright.
+            # UNKNOWN_MESSAGE, and a system-type anchor answers 400
+            # CANNOT_REPLY_TO_SYSTEM_MESSAGE. Either names the reference, not the
+            # delivery container, so retry ONCE in the same container without it
+            # instead of reading the 404 as a deleted thread (which used to escape to
+            # the parent with the invalid reference still attached), retrying the 400
+            # unchanged until the delivery budget is spent, or dropping the message
+            # outright.
             reference_ok = True
 
             async def _post_chunk(target: str, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -2169,12 +2204,18 @@ class FluxerAdapter(BasePlatformAdapter):
                 except Exception as exc:
                     if not (
                         reference_ok
-                        and _is_unknown_message_error(exc)
+                        and _is_reference_rejected_error(exc)
                         and "message_reference" in body
                     ):
                         raise
                     reference_ok = False
-                    logger.info('Fluxer message reference is unknown; retrying in the same container without it')
+                    # Remember the refusal, not just for this send: the same anchor
+                    # is reused by the progress bubble, the uploads and the redelivery
+                    # of this turn, and each repeat cost the reply another retry.
+                    self._mark_unreferenceable(
+                        (body.get("message_reference") or {}).get("message_id")
+                    )
+                    logger.info('Fluxer message reference is refused; retrying in the same container without it')
                     # Rebuild rather than mutate in place: the dict was already
                     # handed to a request. Later split chunks are built from the
                     # shared payload, so the reference is dropped there too.
@@ -2218,11 +2259,12 @@ class FluxerAdapter(BasePlatformAdapter):
                             self._known_channel_ids.add(target_chat_id)
                             payload.pop("message_reference", None)
                             chunk_payload.pop("message_reference", None)
-                            if reply_to and self._reply_to_mode != "off" and reference_ok:
+                            restored = self._reference_payload(reply_to) if reference_ok else None
+                            if restored:
                                 # Restore the shared reference for later chunks too;
                                 # the configured mode still decides its placement.
-                                payload["message_reference"] = {"message_id": str(reply_to)}
-                                chunk_payload["message_reference"] = {"message_id": str(reply_to)}
+                                payload["message_reference"] = restored
+                                chunk_payload["message_reference"] = restored
                                 if index > 0 and self._reply_to_mode != "all":
                                     chunk_payload.pop("message_reference", None)
                             continue
@@ -2240,6 +2282,10 @@ class FluxerAdapter(BasePlatformAdapter):
                     message_ids.append(message_id)
                     # Edits/deletes must target the thread, not the caller's channel.
                     self._remember_message_destination(message_id, target_chat_id)
+                    # A reply posted as a system-type message (a recovered or
+                    # redirected turn posts that way) can never be an anchor itself,
+                    # and the next send in this thread would otherwise re-choose it.
+                    self._mark_unreferenceable(message_id, data.get("type"))
                     verified = await self._verify_delivery(
                         target_chat_id,
                         message_id,
@@ -2660,6 +2706,68 @@ class FluxerAdapter(BasePlatformAdapter):
         send (e.g. restored after a restart), so behaviour is unchanged there.
         """
         return self._message_destinations.get(str(message_id), str(fallback))
+
+    def _mark_unreferenceable(self, message_id: Any, message_type: Any = None) -> None:
+        """Record a message the server will not accept as a reply anchor.
+
+        Only non-ordinary messages are stored: an ordinary post (``type`` 0) is the
+        overwhelmingly common anchor, so keeping the map to the exceptions leaves a
+        lookup miss meaning "try the reference and let the server correct us" at
+        essentially no memory cost. ``message_type`` is diagnostic only.
+        """
+        if message_id in (None, ""):
+            return
+        kind: Optional[int] = None
+        if message_type is not None:
+            try:
+                kind = int(message_type)
+            except (TypeError, ValueError):
+                kind = None
+            if kind == 0:
+                return
+        key = str(message_id)
+        self._unreferenceable[key] = kind
+        self._unreferenceable.move_to_end(key)
+        while len(self._unreferenceable) > self._unreferenceable_max:
+            self._unreferenceable.popitem(last=False)
+
+    def _is_unreferenceable(self, message_id: Optional[str]) -> bool:
+        """Whether this id is known to be refused as a ``message_reference``."""
+        return bool(message_id) and str(message_id) in self._unreferenceable
+
+    def _record_event_message_types(self, data: Dict[str, Any]) -> None:
+        """Learn which messages in an inbound event cannot be reply anchors.
+
+        A system-type post carries bot text (``↪ Redirected current run …``) and
+        arrives through the same ``MESSAGE_CREATE`` handler as an ordinary message,
+        then returns before the adapter looks at its kind. Recording first, and
+        recording the embedded referenced message too, is what stops a later turn
+        from anchoring on it.
+        """
+        if not isinstance(data, Mapping):
+            return
+        self._mark_unreferenceable(data.get("id"), data.get("type"))
+        for key in ("referenced_message", "referencedMessage", "reply_to_message", "replyToMessage"):
+            candidate = data.get(key)
+            if isinstance(candidate, Mapping):
+                self._mark_unreferenceable(candidate.get("id"), candidate.get("type"))
+
+    def _reference_payload(self, reply_to: Optional[str]) -> Optional[Dict[str, str]]:
+        """The ``message_reference`` body for ``reply_to``, or ``None`` to omit it.
+
+        A reference the server is already known to refuse is never put back on the
+        wire: the send would fail identically on every retry, and the reply would
+        only reach the chat through the delayed obligation redelivery.
+        """
+        if not reply_to or self._reply_to_mode == "off":
+            return None
+        if self._is_unreferenceable(reply_to):
+            logger.info(
+                "Fluxer reply anchor %s is not referenceable; sending without the reference",
+                reply_to,
+            )
+            return None
+        return {"message_id": str(reply_to)}
 
     def _forget_thread(self, thread_id: Optional[str]) -> None:
         """Drop every trace of ``thread_id`` so it is never chosen again.
@@ -3202,6 +3310,101 @@ class FluxerAdapter(BasePlatformAdapter):
                 return str(name or "")
         return None
 
+    def _find_session_id_for_chat(
+        self, store: Any, chat_id: str, user_id: Optional[str]
+    ) -> Optional[str]:
+        """Locate the session that owns ``chat_id`` across the store surfaces Hermes ships.
+
+        This lookup has moved between core builds. The one this plugin called
+        unconditionally, ``find_session_by_origin``, is not present on the store the
+        current core hands over, and the raised ``AttributeError`` was swallowed as an
+        optional-naming miss -- so every automatic thread quietly kept its
+        placeholder name for its whole life. Rather than trade one hard dependency for
+        another, each surface is tried in turn and a rung that is missing or raises is
+        skipped: ``find_session_by_origin`` wherever a core offers it, the routing
+        repository's ``session_for_origin``, and finally a scan of
+        ``list_gateway_sessions``, which the store shim has consistently exposed.
+        """
+        platform = str(self.platform.value)
+        participant = str(user_id) if user_id else None
+        failures: list[str] = []
+        for name in ("find_session_by_origin", "session_for_origin"):
+            finder = getattr(store, name, None)
+            if not callable(finder):
+                continue
+            try:
+                found = finder(platform=platform, chat_id=chat_id, user_id=participant)
+            except Exception as exc:
+                failures.append(type(exc).__name__)
+                continue
+            if found:
+                return str(found)
+        try:
+            rows = store.list_gateway_sessions(platform=platform)
+        except Exception as exc:
+            failures.append(type(exc).__name__)
+            rows = None
+        best_id: Optional[str] = None
+        best_rank = float("-inf")
+        for row in rows or []:
+            if not isinstance(row, Mapping) or not row.get("id"):
+                continue
+            if str(row.get("chat_id") or "") != chat_id:
+                continue
+            if participant and str(row.get("user_id") or "") != participant:
+                continue
+            try:
+                rank = float(row.get("last_active") or row.get("started_at") or 0.0)
+            except (TypeError, ValueError):
+                rank = 0.0
+            if rank >= best_rank:
+                best_rank, best_id = rank, str(row["id"])
+        if not best_id and failures:
+            # Type names only: this runs on the naming path of a possibly-private
+            # channel. A rung that raised must stay visible even though the next one
+            # answered, or a missing API -- the failure that hid this bug -- reads
+            # exactly like a session row that has not been written yet.
+            logger.info("Fluxer session origin lookup failed (%s)", ",".join(dict.fromkeys(failures)))
+        return best_id
+
+    def _read_session_title(self, store: Any, session_id: str) -> tuple[Optional[str], Optional[str]]:
+        """Read ``(title, source)`` from whichever title surface this core build exposes.
+
+        The dedicated accessors win when they exist. A build that only hands back
+        whole session rows is read from ``get_session``, whose ``title_source`` column
+        carries the same provenance. When neither reports a source, the pair comes back
+        without one and the caller declines the rename: an unprovenanced title is
+        riskier than a placeholder the user can rename by hand.
+        """
+        getter = getattr(store, "get_session_title", None)
+        if callable(getter):
+            try:
+                title = getter(session_id)
+            except Exception:
+                title = None
+            source = None
+            source_getter = getattr(store, "get_session_title_source", None)
+            if callable(source_getter):
+                try:
+                    source = source_getter(session_id)
+                except Exception:
+                    source = None
+            if title or source is not None:
+                return (
+                    str(title) if title else None,
+                    str(source) if source else None,
+                )
+        try:
+            row = store.get_session(session_id)
+        except Exception:
+            return None, None
+        if not isinstance(row, Mapping):
+            return None, None
+        return (
+            str(row.get("title") or "") or None,
+            str(row.get("title_source") or "") or None,
+        )
+
     def _session_title_for_chat(self, chat_id: str, user_id: Optional[str] = None) -> Optional[str]:
         """The triggering session's title for a chat, or ``None``.
 
@@ -3228,18 +3431,14 @@ class FluxerAdapter(BasePlatformAdapter):
             chat_key = str(chat_id or "")
             if store is None or not chat_key:
                 return None
-            session_id = store.find_session_by_origin(
-                platform=str(self.platform.value), chat_id=chat_key,
-                user_id=str(user_id) if user_id else None,
-            )
+            session_id = self._find_session_id_for_chat(store, chat_key, user_id)
             if not session_id:
                 logger.info('Fluxer no session title: no session row yet')
                 return None
-            source = store.get_session_title_source(session_id)
+            title, source = self._read_session_title(store, session_id)
             if source not in _TITLE_RENAME_SOURCES:
                 logger.info('Fluxer no session title: source is not a user or model title')
                 return None
-            title = store.get_session_title(session_id)
             return str(title).strip() or None
         except Exception as exc:
             # No identifiers and no exception text: this runs on the naming path of
@@ -3931,8 +4130,10 @@ class FluxerAdapter(BasePlatformAdapter):
                         self._disable_turn_thread(chat_id, reply_to, metadata)
         # A thread started from the triggering message already carries the parent
         # context, so a second reference inside it is redundant.
-        if reply_to and self._reply_to_mode != "off" and not started_thread:
-            payload["message_reference"] = {"message_id": str(reply_to)}
+        if not started_thread:
+            reference = self._reference_payload(reply_to)
+            if reference:
+                payload["message_reference"] = reference
         if auto_thread_id and self._thread_is_bot_owned(auto_thread_id) is not True:
             auto_thread_id = None
         return target_chat_id, payload, auto_thread_id
@@ -4234,14 +4435,15 @@ class FluxerAdapter(BasePlatformAdapter):
                 except Exception as exc:
                     if (
                         attempt == 0
-                        and _is_unknown_message_error(exc)
+                        and _is_reference_rejected_error(exc)
                         and "message_reference" in payload
                     ):
                         logger.info(
-                            "Fluxer message reference %s is unknown; retrying upload in %s without it",
+                            "Fluxer message reference %s is refused; retrying upload in %s without it",
                             reply_to,
                             target_chat_id,
                         )
+                        self._mark_unreferenceable(reply_to)
                         reference_rejected = True
                         payload = {
                             k: v for k, v in payload.items() if k != "message_reference"
@@ -4271,10 +4473,11 @@ class FluxerAdapter(BasePlatformAdapter):
                     target_chat_id = str(fallback_chat)
                     self._known_channel_ids.add(target_chat_id)
                     payload.pop("message_reference", None)
-                    # A reference already proven unknown is not restored: it
+                    # A reference already proven refused is not restored: it
                     # would fail the fallback for the same reason.
-                    if reply_to and self._reply_to_mode != "off" and not reference_rejected:
-                        payload["message_reference"] = {"message_id": str(reply_to)}
+                    restored = self._reference_payload(reply_to)
+                    if restored and not reference_rejected:
+                        payload["message_reference"] = restored
                     try:
                         data = await self._multipart_request(
                             "POST",
@@ -4284,11 +4487,12 @@ class FluxerAdapter(BasePlatformAdapter):
                         )
                     except Exception as fallback_exc:
                         if not (
-                            _is_unknown_message_error(fallback_exc)
+                            _is_reference_rejected_error(fallback_exc)
                             and "message_reference" in payload
                         ):
                             raise
                         reference_rejected = True
+                        self._mark_unreferenceable(reply_to)
                         payload = {k: v for k, v in payload.items() if k != "message_reference"}
                         data = await self._multipart_request(
                             "POST",
@@ -5616,6 +5820,12 @@ class FluxerAdapter(BasePlatformAdapter):
 
     async def _handle_message_create(self, data: Dict[str, Any], raw_payload: Dict[str, Any]) -> None:
         msg_id = str(data.get("id") or "")
+        # Record the wire kind BEFORE any early return. A system-type post carries
+        # bot text and is dropped a few lines below by the bot-author check, yet it
+        # is exactly the message a later turn tries to anchor on -- and Fluxer
+        # refuses a reference to it. The embedded referenced message is learned the
+        # same way, because a reply quote hands its id back as the anchor.
+        self._record_event_message_types(data)
         if msg_id and not self._remember_message_id(msg_id):
             return
 

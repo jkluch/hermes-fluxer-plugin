@@ -268,8 +268,14 @@ def real_read_only_store(tmp_path):
         session_id="s1", source="fluxer", chat_id="chan-1",
         session_key="agent:main:fluxer:channel:chan-1:user-1", user_id="user-1",
     )
-    writer.set_auto_title("s1", "Deploy the thing", source="llm")
+    writer.set_session_title("s1", "Deploy the thing")
     writer.close()
+    # The store shim exposes no auto-title writer, so the model-written provenance
+    # the gateway's titler leaves behind is stamped the same way it lands in a real
+    # store: the column the titler updates.
+    with sqlite3.connect(home / "state.db") as conn:
+        conn.execute("UPDATE sessions SET title_source='llm' WHERE id='s1'")
+        conn.commit()
 
     store = hermes_state.SessionDB(db_path=home / "state.db", read_only=True)
     try:
@@ -279,19 +285,38 @@ def real_read_only_store(tmp_path):
 
 
 def test_the_real_store_exposes_what_the_plugin_calls(real_read_only_store):
-    """The seam in the other direction: core's real ``SessionDB`` must carry the
+    """The seam in the other direction: core's real ``SessionDB`` must satisfy the
     calls the adapter makes, with the parameters it passes."""
     store = real_read_only_store
 
     assert store.read_only is True
+    # The origin lookup resolves through a ladder because core has moved this call
+    # between builds, and the store shim raises ``AttributeError`` for any name it
+    # does not carry -- which is what left every automatic thread unnamed. What core
+    # has to guarantee is that the ladder has a rung to stand on, so this pins the
+    # capability rather than one historical spelling of it.
+    rungs = [
+        name for name in ("find_session_by_origin", "session_for_origin", "list_gateway_sessions")
+        if callable(getattr(store, name, None))
+    ]
+    assert rungs, "SessionDB lost every origin lookup the plugin can use"
+    title_reads = [
+        name for name in ("get_session_title", "get_session")
+        if callable(getattr(store, name, None))
+    ]
+    assert title_reads, "SessionDB lost every title read the plugin can use"
     for name, expected in (
         ("find_session_by_origin", {"platform", "chat_id", "thread_id", "user_id"}),
+        ("session_for_origin", {"platform", "chat_id", "thread_id", "user_id"}),
         ("get_session_title", {"session_id"}),
         ("get_session_title_source", {"session_id"}),
+        ("get_session", {"session_id"}),
         ("list_sessions_rich", {"source", "session_key", "limit"}),
     ):
-        assert hasattr(store, name), f"SessionDB lost {name}"
-        params = set(inspect.signature(getattr(store, name)).parameters)
+        call = getattr(store, name, None)
+        if not callable(call):
+            continue
+        params = set(inspect.signature(call).parameters)
         assert expected <= params, f"{name} no longer accepts {expected - params}"
     assert callable(store.close)
 

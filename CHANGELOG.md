@@ -10,6 +10,17 @@ This project uses simple semantic versioning while the plugin is young:
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-06
+
+### Fixed
+
+- A reply anchored on a system-type message (a thread notice, a redirected-run or recovery marker) is no longer refused into oblivion. Fluxer answers `message_reference` to such a message with `400 CANNOT_REPLY_TO_SYSTEM_MESSAGE`; only `404 UNKNOWN_MESSAGE` used to be recognised as a reference problem, so every retry resent the identical refused body, the delivery budget ran out, and the reply reached the chat ~30s later through the obligation redelivery — late and unquoted. A reference refusal is now recovered in one step inside the same container, the offending anchor is remembered so the rest of the turn stops choosing it, and messages the adapter has seen or posted with a non-zero `type` are never offered as an anchor again.
+- Automatic threads get their session title. The title read called `SessionDB.find_session_by_origin` unconditionally, and Hermes' store shim raises `AttributeError` for any name it does not carry, so the lookup failed on every poll, the optional-naming guard reported it as an ordinary miss, and every thread kept its placeholder name for its whole life. The lookup now resolves through whichever origin-finder and title-read the current core exposes, and a rung that raises is logged by exception type so a missing API cannot be misread as "no session row yet".
+
+### Tests
+
+- `tests/test_fluxer_reference_and_title_fixes.py` pins both fixes, including that an unrelated `400` is not mistaken for a reference refusal and that a title of unprovenanced origin still cannot rename a thread. The real-store seam in `tests/test_fluxer_thread_naming.py` now runs against a current Hermes `SessionDB` (its fixture called a titler method the shim does not carry, so it could only ever error) and asserts the capability the plugin needs rather than one historical method name.
+
 ## [0.6.0] - 2026-11-03
 
 ### Added
